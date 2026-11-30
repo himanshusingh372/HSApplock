@@ -5,6 +5,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.PackageManager
 import android.view.accessibility.AccessibilityEvent
 
 class AppMonitorService : AccessibilityService() {
@@ -14,6 +15,7 @@ class AppMonitorService : AccessibilityService() {
     private var lastPromptedKey: String? = null
     private var lastPromptTimeMs: Long = 0L
     private val exitCooldownByPkg = mutableMapOf<String, Long>()
+    private var cachedLauncherPackages: Set<String> = emptySet()
 
     private val screenReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -48,10 +50,17 @@ class AppMonitorService : AccessibilityService() {
             "com.oplus.apprecover"
         )
 
+        // System dialogs, autofill/password managers, share sheets, keyboards, and permission popups
+        // that appear INSIDE an open app without the user leaving that app
         private val TRANSIENT_OVERLAY_PACKAGES = setOf(
             "android",
             "com.android.intentresolver",
             "com.google.android.gms",
+            "com.google.android.ext.services",
+            "com.android.permissioncontroller",
+            "com.google.android.permissioncontroller",
+            "com.miui.permcenter",
+            "com.samsung.android.permissioncontroller",
             "com.google.android.inputmethod.latin",
             "com.samsung.android.honeyboard",
             "com.miui.inputmethod",
@@ -63,11 +72,18 @@ class AppMonitorService : AccessibilityService() {
     override fun onServiceConnected() {
         super.onServiceConnected()
         storage = LockStorage(this)
+        refreshLauncherPackages()
         val filter = IntentFilter().apply {
             addAction(Intent.ACTION_SCREEN_OFF)
             addAction(Intent.ACTION_USER_PRESENT)
         }
         registerReceiver(screenReceiver, filter)
+    }
+
+    private fun refreshLauncherPackages() {
+        val homeIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
+        val resolvers = packageManager.queryIntentActivities(homeIntent, PackageManager.MATCH_DEFAULT_ONLY)
+        cachedLauncherPackages = resolvers.mapNotNull { it.activityInfo?.packageName }.toSet()
     }
 
     override fun onDestroy() {
@@ -82,8 +98,7 @@ class AppMonitorService : AccessibilityService() {
         if (event == null) return
         val eventType = event.eventType
         if (eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
-            eventType != AccessibilityEvent.TYPE_WINDOWS_CHANGED &&
-            eventType != AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED
+            eventType != AccessibilityEvent.TYPE_WINDOWS_CHANGED
         ) {
             return
         }
@@ -98,12 +113,12 @@ class AppMonitorService : AccessibilityService() {
             return
         }
 
+        // Only trust rootInActiveWindow when available; ignore null/transient transition windows
         val rootPkg = rootInActiveWindow?.packageName?.toString()
         val eventPkg = event.packageName?.toString()
-
         val pkg = when {
-            !rootPkg.isNullOrEmpty() && !TRANSIENT_OVERLAY_PACKAGES.contains(rootPkg) -> rootPkg
-            !eventPkg.isNullOrEmpty() -> eventPkg
+            !rootPkg.isNullOrEmpty() -> rootPkg
+            eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED && !eventPkg.isNullOrEmpty() -> eventPkg
             else -> return
         }
 
@@ -113,7 +128,7 @@ class AppMonitorService : AccessibilityService() {
 
         val className = event.className?.toString().orEmpty()
 
-        // Clear all active sessions immediately when Recents / Overview opens
+        // Clear all active unlock sessions immediately when Recents / Overview opens
         val isRecentsScreen = pkg == "com.android.systemui" &&
             (className.contains("Recents", ignoreCase = true) ||
                 className.contains("Overview", ignoreCase = true) ||
@@ -125,29 +140,41 @@ class AppMonitorService : AccessibilityService() {
             return
         }
 
+        // Ignore SystemUI status bar / notification shade / volume / toast overlays
         if (pkg == "com.android.systemui") return
 
+        // If the user returned to the Home Launcher, clear the previously active app's session
+        if (cachedLauncherPackages.isEmpty()) refreshLauncherPackages()
+        if (cachedLauncherPackages.contains(pkg)) {
+            val prev = activeForegroundPkg
+            if (prev != null && storage.isInstantLockEnabled) {
+                storage.clearAppUnlocked(prev)
+                exitCooldownByPkg[prev] = System.currentTimeMillis()
+                if (SETTINGS_PACKAGES.contains(prev) || INSTALLER_PACKAGES.contains(prev)) {
+                    SETTINGS_PACKAGES.forEach {
+                        storage.clearAppUnlocked(it)
+                        exitCooldownByPkg[it] = System.currentTimeMillis()
+                    }
+                    INSTALLER_PACKAGES.forEach {
+                        storage.clearAppUnlocked(it)
+                        exitCooldownByPkg[it] = System.currentTimeMillis()
+                    }
+                }
+            }
+            activeForegroundPkg = null
+            return
+        }
+
+        // Switched between two distinct real apps
         val prev = activeForegroundPkg
         if (prev != null && prev != pkg) {
             if (storage.isInstantLockEnabled) {
-                val prevIsSettingsOrInstaller = SETTINGS_PACKAGES.contains(prev) || INSTALLER_PACKAGES.contains(prev)
-                val currIsSettingsOrInstaller = SETTINGS_PACKAGES.contains(pkg) || INSTALLER_PACKAGES.contains(pkg)
+                val prevIsSettingsGroup = SETTINGS_PACKAGES.contains(prev) || INSTALLER_PACKAGES.contains(prev)
+                val currIsSettingsGroup = SETTINGS_PACKAGES.contains(pkg) || INSTALLER_PACKAGES.contains(pkg)
 
-                if (prevIsSettingsOrInstaller && currIsSettingsOrInstaller) {
-                    // Keep Settings/App Info unlocked across Uninstall -> Cancel dialog transitions
-                } else {
+                if (!(prevIsSettingsGroup && currIsSettingsGroup)) {
                     storage.clearAppUnlocked(prev)
                     exitCooldownByPkg[prev] = System.currentTimeMillis()
-                    if (prevIsSettingsOrInstaller) {
-                        SETTINGS_PACKAGES.forEach {
-                            storage.clearAppUnlocked(it)
-                            exitCooldownByPkg[it] = System.currentTimeMillis()
-                        }
-                        INSTALLER_PACKAGES.forEach {
-                            storage.clearAppUnlocked(it)
-                            exitCooldownByPkg[it] = System.currentTimeMillis()
-                        }
-                    }
                 }
             }
         }
@@ -155,10 +182,9 @@ class AppMonitorService : AccessibilityService() {
 
         val lockedApps = storage.getLockedApps()
         if (lockedApps.contains(pkg)) {
-            // Suppress trailing window-content events right after pressing Back/Home out of an app
             val exitedAt = exitCooldownByPkg[pkg] ?: 0L
             if (eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
-                System.currentTimeMillis() - exitedAt < 1000L
+                System.currentTimeMillis() - exitedAt < 900L
             ) {
                 return
             }
