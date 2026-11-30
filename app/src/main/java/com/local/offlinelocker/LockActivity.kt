@@ -258,7 +258,7 @@ class LockActivity : FragmentActivity() {
         return wrapper
     }
 
-    private fun buildAuthView(): LinearLayout {
+   private fun buildAuthView(): LinearLayout {
         val (appLabel, appDrawable) = resolveTargetAppInfo()
         val density = resources.displayMetrics.density
 
@@ -321,7 +321,7 @@ class LockActivity : FragmentActivity() {
         }
         rebuildPinDots(storage.getPinLength())
 
-        // Full-Width Expanded Keypad
+        // Full-Width Expanded Keypad with Instant Touch Response
         pinKeypadContainer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
@@ -359,18 +359,38 @@ class LockActivity : FragmentActivity() {
                 }
 
                 val isActionKey = digit == "⌫" || digit == "→"
+                val baseColor = if (isActionKey) COLOR_KEY_ACCENT else COLOR_KEY_CIRCLE
+                val pressedColor = if (isActionKey) Color.parseColor("#E59F65") else Color.parseColor("#E2DDD5")
+
+                val keyBg = GradientDrawable().apply {
+                    shape = GradientDrawable.OVAL
+                    setColor(baseColor)
+                }
+
                 val keyBtn = TextView(this).apply {
                     text = digit
                     textSize = if (isActionKey) 22.0f else 28.0f
                     typeface = Typeface.create("sans-serif", Typeface.NORMAL)
                     gravity = Gravity.CENTER
                     setTextColor(COLOR_TEXT_PRIMARY)
-                    background = GradientDrawable().apply {
-                        shape = GradientDrawable.OVAL
-                        setColor(if (isActionKey) COLOR_KEY_ACCENT else COLOR_KEY_CIRCLE)
-                    }
+                    background = keyBg
+                    isHapticFeedbackEnabled = true
                     layoutParams = LinearLayout.LayoutParams(btnSizePx, btnSizePx)
-                    setOnClickListener { onKeypadPress(digit) }
+                    setOnTouchListener { v, event ->
+                        when (event.actionMasked) {
+                            MotionEvent.ACTION_DOWN -> {
+                                keyBg.setColor(pressedColor)
+                                v.performHapticFeedback(android.view.HapticFeedbackConstants.KEYBOARD_TAP)
+                                onKeypadPress(digit)
+                                true
+                            }
+                            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                                keyBg.setColor(baseColor)
+                                true
+                            }
+                            else -> false
+                        }
+                    }
                 }
                 cellWrapper.addView(keyBtn)
                 rowLayout.addView(cellWrapper)
@@ -432,7 +452,6 @@ class LockActivity : FragmentActivity() {
                 rightMargin = (density * 8).toInt()
             }
         }
-        // Use fingerprint resource if available on device
         val fpResId = resources.getIdentifier("ic_fingerprint", "drawable", "android")
         if (fpResId != 0) {
             bioIcon.setImageResource(fpResId)
@@ -484,7 +503,6 @@ class LockActivity : FragmentActivity() {
         container.addView(bottomPillRow)
         return container
     }
-
     private fun rebuildPinDots(totalDots: Int) {
         pinDotsRow.removeAllViews()
         dotViews.clear()
