@@ -244,7 +244,7 @@ class LockActivity : FragmentActivity() {
                 when (event.action) {
                     MotionEvent.ACTION_DOWN -> {
                         secretTriggered = false
-                        holdHandler.postDelayed(unlockRunnable, 1800L)
+                        holdHandler.postDelayed(unlockRunnable, 1000L)
                         true
                     }
                     MotionEvent.ACTION_UP -> {
