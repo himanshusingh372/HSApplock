@@ -116,8 +116,24 @@ class LockActivity : FragmentActivity() {
         return super.dispatchTouchEvent(ev)
     }
 
-    private fun resolveTargetAppInfo(): Pair<String, Drawable> {
+   private fun resolveTargetAppInfo(): Pair<String, Drawable> {
         val rawPkg = targetPackage.removePrefix("APP_")
+        if (rawPkg == "PACKAGE_INSTALLER_GROUP") {
+            val candidates = listOf(
+                "com.google.android.packageinstaller",
+                "com.android.packageinstaller",
+                "com.miui.packageinstaller",
+                "com.samsung.android.packageinstaller",
+                "com.coloros.packageinstaller"
+            )
+            for (pkg in candidates) {
+                try {
+                    val info = packageManager.getApplicationInfo(pkg, 0)
+                    return Pair("Package Installer", packageManager.getApplicationIcon(info))
+                } catch (_: Exception) {
+                }
+            }
+        }
         if (rawPkg.isEmpty() || rawPkg == "SELF_APP_LOCK") {
             val selfIcon = try {
                 packageManager.getApplicationIcon(packageName)
