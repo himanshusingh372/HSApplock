@@ -14,6 +14,7 @@ class AppMonitorService : AccessibilityService() {
     private var activeForegroundPkg: String? = null
     private var lastPromptedKey: String? = null
     private var lastPromptTimeMs: Long = 0L
+    private var installerGraceUntilMs: Long = 0L
     private val exitCooldownByPkg = mutableMapOf<String, Long>()
     private var cachedLauncherPackages: Set<String> = emptySet()
 
@@ -26,12 +27,15 @@ class AppMonitorService : AccessibilityService() {
                 }
                 activeForegroundPkg = null
                 lastPromptedKey = null
+                installerGraceUntilMs = 0L
                 exitCooldownByPkg.clear()
             }
         }
     }
 
     companion object {
+        private const val INSTALLER_GROUP_KEY = "APP_PACKAGE_INSTALLER_GROUP"
+
         private val SETTINGS_PACKAGES = setOf(
             "com.android.settings",
             "com.miui.securitycenter",
@@ -50,15 +54,12 @@ class AppMonitorService : AccessibilityService() {
             "com.oplus.apprecover"
         )
 
-        // System dialogs, autofill/password managers, share sheets, keyboards, and permission popups
-        // that appear INSIDE an open app without the user leaving that app
         private val TRANSIENT_OVERLAY_PACKAGES = setOf(
             "android",
             "com.android.intentresolver",
             "com.google.android.gms",
             "com.google.android.ext.services",
             "com.android.permissioncontroller",
-            "com.google.android.permissioncontroller",
             "com.miui.permcenter",
             "com.samsung.android.permissioncontroller",
             "com.google.android.inputmethod.latin",
@@ -113,7 +114,6 @@ class AppMonitorService : AccessibilityService() {
             return
         }
 
-        // Only trust rootInActiveWindow when available; ignore null/transient transition windows
         val rootPkg = rootInActiveWindow?.packageName?.toString()
         val eventPkg = event.packageName?.toString()
         val pkg = when {
@@ -127,8 +127,9 @@ class AppMonitorService : AccessibilityService() {
         }
 
         val className = event.className?.toString().orEmpty()
+        val now = System.currentTimeMillis()
 
-        // Clear all active unlock sessions immediately when Recents / Overview opens
+        // Clear all active unlock sessions when Recents / Overview opens
         val isRecentsScreen = pkg == "com.android.systemui" &&
             (className.contains("Recents", ignoreCase = true) ||
                 className.contains("Overview", ignoreCase = true) ||
@@ -137,54 +138,78 @@ class AppMonitorService : AccessibilityService() {
         if (isRecentsScreen) {
             storage.clearAllUnlockedApps()
             activeForegroundPkg = null
+            installerGraceUntilMs = 0L
             return
         }
 
-        // Ignore SystemUI status bar / notification shade / volume / toast overlays
         if (pkg == "com.android.systemui") return
 
-        // If the user returned to the Home Launcher, clear the previously active app's session
+        // Home Launcher returned to foreground
         if (cachedLauncherPackages.isEmpty()) refreshLauncherPackages()
         if (cachedLauncherPackages.contains(pkg)) {
             val prev = activeForegroundPkg
             if (prev != null && storage.isInstantLockEnabled) {
                 storage.clearAppUnlocked(prev)
-                exitCooldownByPkg[prev] = System.currentTimeMillis()
-                if (SETTINGS_PACKAGES.contains(prev) || INSTALLER_PACKAGES.contains(prev)) {
+                exitCooldownByPkg[prev] = now
+
+                if (SETTINGS_PACKAGES.contains(prev)) {
                     SETTINGS_PACKAGES.forEach {
                         storage.clearAppUnlocked(it)
-                        exitCooldownByPkg[it] = System.currentTimeMillis()
+                        exitCooldownByPkg[it] = now
                     }
-                    INSTALLER_PACKAGES.forEach {
-                        storage.clearAppUnlocked(it)
-                        exitCooldownByPkg[it] = System.currentTimeMillis()
-                    }
+                }
+
+                // Only clear the installer unlock if the 3s multi-dialog handoff window has passed
+                if (INSTALLER_PACKAGES.contains(prev) && now > installerGraceUntilMs) {
+                    clearAllInstallerUnlocks(now)
                 }
             }
             activeForegroundPkg = null
             return
         }
 
-        // Switched between two distinct real apps
+        // Switched between two distinct non-launcher apps
         val prev = activeForegroundPkg
-        if (prev != null && prev != pkg) {
-            if (storage.isInstantLockEnabled) {
-                val prevIsSettingsGroup = SETTINGS_PACKAGES.contains(prev) || INSTALLER_PACKAGES.contains(prev)
-                val currIsSettingsGroup = SETTINGS_PACKAGES.contains(pkg) || INSTALLER_PACKAGES.contains(pkg)
+        if (prev != null && prev != pkg && storage.isInstantLockEnabled) {
+            val prevIsSettingsOrInstaller = SETTINGS_PACKAGES.contains(prev) || INSTALLER_PACKAGES.contains(prev)
+            val currIsSettingsOrInstaller = SETTINGS_PACKAGES.contains(pkg) || INSTALLER_PACKAGES.contains(pkg)
 
-                if (!(prevIsSettingsGroup && currIsSettingsGroup)) {
-                    storage.clearAppUnlocked(prev)
-                    exitCooldownByPkg[prev] = System.currentTimeMillis()
+            if (!(prevIsSettingsOrInstaller && currIsSettingsOrInstaller)) {
+                storage.clearAppUnlocked(prev)
+                exitCooldownByPkg[prev] = now
+                if (INSTALLER_PACKAGES.contains(prev)) {
+                    clearAllInstallerUnlocks(now)
                 }
             }
         }
         activeForegroundPkg = pkg
 
         val lockedApps = storage.getLockedApps()
+
+        // 1. Unified Package Installer check (covers all installer packages with one single prompt)
+        if (INSTALLER_PACKAGES.contains(pkg)) {
+            val isAnyInstallerLocked = INSTALLER_PACKAGES.any { lockedApps.contains(it) }
+            if (!isAnyInstallerLocked) return
+
+            val isInstallerUnlocked = storage.isAppUnlocked(INSTALLER_GROUP_KEY) ||
+                INSTALLER_PACKAGES.any { storage.isAppUnlocked("APP_$it") }
+
+            if (isInstallerUnlocked) {
+                // Keep grace window alive while user finishes confirming Uninstall / Cancel
+                installerGraceUntilMs = now + 3000L
+                return
+            }
+
+            val isFakeCrash = INSTALLER_PACKAGES.any { storage.getFakeCrashApps().contains(it) }
+            launchGuard(key = INSTALLER_GROUP_KEY, targetPackage = INSTALLER_GROUP_KEY, isFakeCrash = isFakeCrash)
+            return
+        }
+
+        // 2. Standard Locked Apps & Settings check
         if (lockedApps.contains(pkg)) {
             val exitedAt = exitCooldownByPkg[pkg] ?: 0L
             if (eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
-                System.currentTimeMillis() - exitedAt < 900L
+                now - exitedAt < 1000L
             ) {
                 return
             }
@@ -197,9 +222,17 @@ class AppMonitorService : AccessibilityService() {
         }
     }
 
+    private fun clearAllInstallerUnlocks(now: Long) {
+        storage.clearAppUnlocked(INSTALLER_GROUP_KEY)
+        INSTALLER_PACKAGES.forEach {
+            storage.clearAppUnlocked("APP_$it")
+            exitCooldownByPkg[it] = now
+        }
+    }
+
     private fun launchGuard(key: String, targetPackage: String, isFakeCrash: Boolean) {
         val now = System.currentTimeMillis()
-        if (key == lastPromptedKey && (now - lastPromptTimeMs) < 900L) return
+        if (key == lastPromptedKey && (now - lastPromptTimeMs) < 1200L) return
         lastPromptedKey = key
         lastPromptTimeMs = now
 
